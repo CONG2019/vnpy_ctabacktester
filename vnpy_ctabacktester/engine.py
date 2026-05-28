@@ -55,6 +55,11 @@ class BacktesterEngine(BaseEngine):
         # Optimization result
         self.result_values: list | None = None
 
+        # Backtesting parameters for chart display
+        self._interval: str = ""
+        self._strategy_setting: dict = {}
+        self._custom_indicators: dict = {}
+
     def init_engine(self) -> None:
         """"""
         self.write_log(_("初始化CTA回测引擎"))
@@ -158,6 +163,10 @@ class BacktesterEngine(BaseEngine):
 
         engine: BacktestingEngine = self.backtesting_engine
         engine.clear_data()
+        engine.daily_df = DataFrame()
+
+        self._interval = interval
+        self._strategy_setting = setting
 
         if interval == Interval.TICK.value:
             mode: BacktestingMode = BacktestingMode.TICK
@@ -200,6 +209,10 @@ class BacktesterEngine(BaseEngine):
 
         self.result_df = engine.calculate_result()
         self.result_statistics = engine.calculate_statistics(output=False)
+
+        # Read custom indicators from strategy
+        strategy = getattr(engine, "strategy", None)
+        self._custom_indicators = getattr(strategy, "custom_indicators", {})
 
         # Clear thread object handler.
         self.thread = None
@@ -482,6 +495,18 @@ class BacktesterEngine(BaseEngine):
         """"""
         history_data: list = self.backtesting_engine.history_data
         return history_data
+
+    def get_interval(self) -> str:
+        """"""
+        return self._interval
+
+    def get_strategy_setting(self) -> dict:
+        """"""
+        return self._strategy_setting
+
+    def get_custom_indicators(self) -> dict:
+        """"""
+        return self._custom_indicators
 
     def get_strategy_class_file(self, class_name: str) -> str:
         """"""

@@ -1,9 +1,14 @@
-import platform
+import bisect
 import csv
+import json
+import os
+import platform
 import shutil
 import subprocess
-from datetime import datetime, timedelta
+import tempfile
+import time
 from copy import copy
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import numpy as np
@@ -15,8 +20,18 @@ from vnpy.trader.engine import MainEngine
 from vnpy.trader.ui import QtCore, QtWidgets, QtGui
 from vnpy.trader.ui.widget import BaseMonitor, BaseCell, DirectionCell, EnumCell
 from vnpy.event import Event, EventEngine
-from vnpy.chart import ChartWidget, CandleItem, VolumeItem
 from vnpy.trader.utility import load_json, save_json
+from vnpy_kline import KLineChart
+
+try:
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineSettings
+    except ImportError:
+        from PySide6.QtWebEngineWidgets import QWebEngineSettings
+    HAS_WEB_ENGINE: bool = True
+except ImportError:
+    HAS_WEB_ENGINE: bool = False
 from vnpy.trader.object import BarData, TradeData, OrderData
 from vnpy.trader.database import DB_TZ
 from vnpy_ctastrategy.backtesting import DailyResult
@@ -295,7 +310,7 @@ class BacktesterManager(QtWidgets.QWidget):
             self.statistics_monitor.set_data(statistics)
 
         df: DataFrame | None = self.backtester_engine.get_result_df()
-        if df is not None:
+        if df is not None and not df.empty:
             self.chart.set_data(df)
 
         self.trade_button.setEnabled(True)
@@ -502,9 +517,14 @@ class BacktesterManager(QtWidgets.QWidget):
         """"""
         if not self.candle_dialog.is_updated():
             history: list = self.backtester_engine.get_history_data()
-            self.candle_dialog.update_history(history)
+            interval: str = self.backtester_engine.get_interval()
+            setting: dict = self.backtester_engine.get_strategy_setting()
+            self.candle_dialog.update_history(history, interval, setting)
 
             trades: list[TradeData] = self.backtester_engine.get_all_trades()
+            custom_indicators: dict = self.backtester_engine.get_custom_indicators()
+            self.candle_dialog.update_custom_indicators(custom_indicators)
+            self.candle_dialog.show()
             self.candle_dialog.update_trades(trades)
 
         self.candle_dialog.exec_()
@@ -817,8 +837,8 @@ class BacktesterChart(pg.GraphicsLayoutWidget):
             self.dates[n] = date
 
         # Set data for curve of balance and drawdown
-        self.balance_curve.setData(df["balance"])
-        self.drawdown_curve.setData(df["drawdown"])
+        self.balance_curve.setData(df["balance"].to_numpy())
+        self.drawdown_curve.setData(df["drawdown"].to_numpy())
 
         # Set data for daily pnl bar
         profit_pnl_x: list = []
@@ -1206,6 +1226,11 @@ class BacktestingResultDialog(QtWidgets.QDialog):
         return self.updated
 
 
+BASE_INTERVAL_MINUTES: dict[str, int] = {
+    "1m": 1, "1h": 60, "d": 1440, "w": 10080,
+}
+
+
 class CandleChartDialog(QtWidgets.QDialog):
     """"""
 
@@ -1214,15 +1239,12 @@ class CandleChartDialog(QtWidgets.QDialog):
         super().__init__()
 
         self.updated: bool = False
-
-        self.dt_ix_map: dict = {}
-        self.ix_bar_map: dict = {}
-
-        self.high_price = 0
-        self.low_price = 0
-        self.price_range = 0
-
-        self.items: list = []
+        self.bars: list[BarData] = []
+        self._trade_pairs: list = []
+        self._html_path: str = ""
+        self._db_interval_str: str = ""
+        self._strategy_setting: dict = {}
+        self._custom_indicator_data: dict = {}
 
         self.init_ui()
 
@@ -1231,199 +1253,267 @@ class CandleChartDialog(QtWidgets.QDialog):
         self.setWindowTitle(_("回测K线图表"))
         self.resize(1400, 800)
 
-        # Create chart widget
-        self.chart: ChartWidget = ChartWidget()
-        self.chart.add_plot("candle", hide_x_axis=True)
-        self.chart.add_plot("volume", maximum_height=200)
-        self.chart.add_item(CandleItem, "candle", "candle")
-        self.chart.add_item(VolumeItem, "volume", "volume")
-        self.chart.add_cursor()
-
-        # Create help widget
-        text1: str = _("红色虚线 —— 盈利交易")
-        label1: QtWidgets.QLabel = QtWidgets.QLabel(text1)
-        label1.setStyleSheet("color:red")
-
-        text2: str = _("绿色虚线 —— 亏损交易")
-        label2: QtWidgets.QLabel = QtWidgets.QLabel(text2)
-        label2.setStyleSheet("color:#00FF00")
-
-        text3: str = _("黄色向上箭头 —— 买入开仓 Buy")
-        label3: QtWidgets.QLabel = QtWidgets.QLabel(text3)
-        label3.setStyleSheet("color:yellow")
-
-        text4: str = _("黄色向下箭头 —— 卖出平仓 Sell")
-        label4: QtWidgets.QLabel = QtWidgets.QLabel(text4)
-        label4.setStyleSheet("color:yellow")
-
-        text5: str = _("紫红向下箭头 —— 卖出开仓 Short")
-        label5: QtWidgets.QLabel = QtWidgets.QLabel(text5)
-        label5.setStyleSheet("color:magenta")
-
-        text6: str = _("紫红向上箭头 —— 买入平仓 Cover")
-        label6: QtWidgets.QLabel = QtWidgets.QLabel(text6)
-        label6.setStyleSheet("color:magenta")
-
-        hbox1: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        hbox1.addStretch()
-        hbox1.addWidget(label1)
-        hbox1.addStretch()
-        hbox1.addWidget(label2)
-        hbox1.addStretch()
-
-        hbox2: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        hbox2.addStretch()
-        hbox2.addWidget(label3)
-        hbox2.addStretch()
-        hbox2.addWidget(label4)
-        hbox2.addStretch()
-
-        hbox3: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        hbox3.addStretch()
-        hbox3.addWidget(label5)
-        hbox3.addStretch()
-        hbox3.addWidget(label6)
-        hbox3.addStretch()
-
-        # Set layout
         vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
-        vbox.addWidget(self.chart)
-        vbox.addLayout(hbox1)
-        vbox.addLayout(hbox2)
-        vbox.addLayout(hbox3)
+        vbox.setContentsMargins(0, 0, 0, 0)
+
+        if HAS_WEB_ENGINE:
+            self.browser: QWebEngineView = QWebEngineView()
+            settings = self.browser.settings()
+            settings.setAttribute(
+                QWebEngineSettings.LocalContentCanAccessRemoteUrls, True
+            )
+            settings.setAttribute(QWebEngineSettings.JavascriptEnabled, True)
+            vbox.addWidget(self.browser, 1)
+        else:
+            self.browser: QtWidgets.QLabel = QtWidgets.QLabel(
+                _("需要Qt WebEngine支持才能显示K线图表")
+            )
+            self.browser.setAlignment(QtCore.Qt.AlignCenter)
+            vbox.addWidget(self.browser, 1)
+
+        legend_text: str = (
+            '<span style="color:red;font-size:13px;">红色虚线 —— 盈利交易</span>'
+            '&nbsp;&nbsp;&nbsp;'
+            '<span style="color:#00FF00;font-size:13px;">绿色虚线 —— 亏损交易</span>'
+            '&nbsp;&nbsp;&nbsp;'
+            '<span style="color:yellow;font-size:13px;">黄色▲ —— 买开 / 卖平</span>'
+            '&nbsp;&nbsp;&nbsp;'
+            '<span style="color:magenta;font-size:13px;">紫红▲ —— 卖开 / 买平</span>'
+        )
+        legend_label: QtWidgets.QLabel = QtWidgets.QLabel(legend_text)
+        legend_label.setAlignment(QtCore.Qt.AlignCenter)
+        vbox.addWidget(legend_label)
+
         self.setLayout(vbox)
 
-    def update_history(self, history: list) -> None:
+    def update_history(self, history: list[BarData],
+                       db_interval_str: str = "",
+                       strategy_setting: dict | None = None) -> None:
         """"""
         self.updated = True
-        self.chart.update_history(history)
+        self.bars = history
+        self._db_interval_str = db_interval_str
+        self._strategy_setting = strategy_setting or {}
 
-        for ix, bar in enumerate(history):
-            self.ix_bar_map[ix] = bar
-            self.dt_ix_map[bar.datetime] = ix
-
-            if not self.high_price:
-                self.high_price = bar.high_price
-                self.low_price = bar.low_price
-            else:
-                self.high_price = max(self.high_price, bar.high_price)
-                self.low_price = min(self.low_price, bar.low_price)
-
-        self.price_range = self.high_price - self.low_price
-
-    def update_trades(self, trades: list) -> None:
+    def update_trades(self, trades: list[TradeData]) -> None:
         """"""
-        trade_pairs: list = generate_trade_pairs(trades)
+        self._trade_pairs = generate_trade_pairs(trades)
+        self._render_chart()
 
-        candle_plot: pg.PlotItem = self.chart.get_plot("candle")
+    def _get_chart_bars(self) -> tuple[list[BarData], Interval | None]:
+        """Determine display bars and interval for chart.
 
-        scatter_data: list = []
+        Returns (display_bars, chart_interval).
+        If strategy has bar_window, synthesize bars at target interval.
+        """
+        if not self.bars:
+            return [], None
 
-        y_adjustment: float = self.price_range * 0.001
+        base_bars: list[BarData] = self.bars
+        base_interval_str: str = self._db_interval_str
+        bar_window: int = self._strategy_setting.get("bar_window", 0)
 
-        for d in trade_pairs:
-            open_ix = self.dt_ix_map[d["open_dt"]]
-            close_ix = self.dt_ix_map[d["close_dt"]]
-            open_price = d["open_price"]
-            close_price = d["close_price"]
+        if not bar_window or not base_interval_str:
+            return base_bars, base_bars[0].interval
 
-            # Trade Line
-            x: list = [open_ix, close_ix]
-            y: list = [open_price, close_price]
+        base_minutes: int = BASE_INTERVAL_MINUTES.get(base_interval_str, 1)
+        target_minutes: int = base_minutes * bar_window
 
-            if d["direction"] == Direction.LONG and close_price >= open_price:
-                color: str = "r"
-            elif d["direction"] == Direction.SHORT and close_price <= open_price:
-                color = "r"
+        if base_minutes == target_minutes:
+            return base_bars, base_bars[0].interval
+
+        if target_minutes < 60:
+            interval_type, window = "minute", target_minutes
+        elif target_minutes < 1440:
+            if target_minutes % 60 == 0:
+                interval_type, window = "hour", target_minutes // 60
             else:
-                color = "g"
+                interval_type, window = "minute", target_minutes
+        else:
+            interval_type, window = "day", target_minutes // 1440
 
-            pen: QtGui.QPen = pg.mkPen(color, width=1.5, style=QtCore.Qt.PenStyle.DashLine)
-            item: pg.PlotCurveItem = pg.PlotCurveItem(x, y, pen=pen)
+        from vnpy_kline.synthesizer import aggregate_bars
+        display_bars: list[BarData] = aggregate_bars(base_bars, interval_type, window)
 
-            self.items.append(item)
-            candle_plot.addItem(item)
+        chart_interval: Interval = Interval.DAILY if target_minutes >= 1440 else Interval.MINUTE
+        for bar in display_bars:
+            bar.interval = chart_interval
 
-            # Trade Scatter
-            open_bar: BarData = self.ix_bar_map[open_ix]
-            close_bar: BarData = self.ix_bar_map[close_ix]
+        return display_bars, chart_interval
 
-            if d["direction"] == Direction.LONG:
-                scatter_color: str = "yellow"
-                open_symbol: str = "t1"
-                close_symbol: str = "t"
-                open_side: int = 1
-                close_side: int = -1
-                open_y: float = open_bar.low_price
-                close_y: float = close_bar.high_price
-            else:
-                scatter_color = "magenta"
-                open_symbol = "t"
-                close_symbol = "t1"
-                open_side = -1
-                close_side = 1
-                open_y = open_bar.high_price
-                close_y = close_bar.low_price
+    def _render_chart(self) -> None:
+        """"""
+        if not self.bars:
+            return
 
-            pen = pg.mkPen(QtGui.QColor(scatter_color))
-            brush: QtGui.QBrush = pg.mkBrush(QtGui.QColor(scatter_color))
-            size: int = 10
+        has_custom = bool(self._custom_indicator_data)
 
-            open_scatter: dict = {
-                "pos": (open_ix, open_y - open_side * y_adjustment),
-                "size": size,
-                "pen": pen,
-                "brush": brush,
-                "symbol": open_symbol
+        if has_custom and "_bars" in self._custom_indicator_data:
+            display_bars = self._custom_indicator_data["_bars"]
+            chart_interval = display_bars[0].interval if display_bars else None
+        else:
+            display_bars, chart_interval = self._get_chart_bars()
+
+        browser_height: int = self.browser.height()
+        chart_height: int = max(browser_height, 400)
+        chart: KLineChart = KLineChart(
+            title=_("回测K线图表"),
+            width="100%",
+            height=f"{chart_height}px",
+        )
+        chart.from_bars(display_bars)
+        chart.add_volume()
+        chart.add_ma(5, 10, 20, 30, 60)
+        chart.add_boll()
+        chart.add_macd()
+        chart.add_rsi()
+        chart.add_kdj()
+
+        if has_custom:
+            custom_data = {
+                k: v for k, v in self._custom_indicator_data.items()
+                if k != "_bars"
             }
+            if custom_data:
+                n_bars = len(display_bars)
+                for name, vals in custom_data.items():
+                    if len(vals) < n_bars:
+                        custom_data[name] = [None] * (n_bars - len(vals)) + vals
+                chart.add_custom_lines(custom_data)
 
-            close_scatter: dict = {
-                "pos": (close_ix, close_y - close_side * y_adjustment),
-                "size": size,
-                "pen": pen,
-                "brush": brush,
-                "symbol": close_symbol
-            }
+        if self._trade_pairs:
+            mark_line_data, mark_point_data = self._build_marker_data(
+                display_bars, chart_interval
+            )
+            chart.add_trade_markers(mark_line_data, mark_point_data)
 
-            scatter_data.append(open_scatter)
-            scatter_data.append(close_scatter)
+        html: str = chart.render_html()
+        # Remove body margin to prevent scrollbars
+        html = html.replace(
+            "</head>",
+            "<style>body{margin:0;}</style></head>",
+        )
 
-            # Trade text
-            volume = d["volume"]
-            text_color: QtGui.QColor = QtGui.QColor(scatter_color)
-            open_text: pg.TextItem = pg.TextItem(f"[{volume}]", color=text_color, anchor=(0.5, 0.5))
-            close_text: pg.TextItem = pg.TextItem(f"[{volume}]", color=text_color, anchor=(0.5, 0.5))
+        html_file: str = os.path.join(
+            tempfile.gettempdir(), f"vnpy_backtest_{id(self)}_{int(time.time())}.html"
+        )
+        with open(html_file, "w", encoding="utf-8") as f:
+            f.write(html)
+        self._html_path = html_file
 
-            open_text.setPos(open_ix, open_y - open_side * y_adjustment * 3)
-            close_text.setPos(close_ix, close_y - close_side * y_adjustment * 3)
+        if HAS_WEB_ENGINE:
+            self.browser.load(QtCore.QUrl.fromLocalFile(html_file))
+        else:
+            import webbrowser
+            webbrowser.open(html_file)
 
-            self.items.append(open_text)
-            self.items.append(close_text)
+    def _build_marker_data(self, display_bars: list[BarData],
+                           chart_interval: Interval | None
+                           ) -> tuple[list, list]:
+        """Build markLine and markPoint data for ECharts."""
+        if chart_interval in {Interval.DAILY, Interval.WEEKLY}:
+            dt_format: str = "%Y-%m-%d"
+        else:
+            dt_format: str = "%Y-%m-%d %H:%M"
 
-            candle_plot.addItem(open_text)
-            candle_plot.addItem(close_text)
+        dt_sorted: list[datetime] = [b.datetime for b in display_bars]
+        dt_str_map: dict[datetime, str] = {
+            b.datetime: b.datetime.strftime(dt_format) for b in display_bars
+        }
 
-        trade_scatter: pg.ScatterPlotItem = pg.ScatterPlotItem(scatter_data)
-        self.items.append(trade_scatter)
-        candle_plot.addItem(trade_scatter)
+        def _xaxis_label(trade_dt: datetime) -> str:
+            idx: int = bisect.bisect_right(dt_sorted, trade_dt) - 1
+            if idx >= 0:
+                return dt_str_map[dt_sorted[idx]]
+            return trade_dt.strftime(dt_format)
+
+        mark_line_data: list = []
+        mark_point_data: list = []
+
+        # Track all marker positions (open AND close) to detect overlaps
+        used_positions: dict[tuple[str, float], int] = {}
+
+        for d in self._trade_pairs:
+            open_str: str = _xaxis_label(d["open_dt"])
+            close_str: str = _xaxis_label(d["close_dt"])
+
+            is_profit: bool = (
+                (d["direction"] == Direction.LONG and d["close_price"] >= d["open_price"])
+                or (d["direction"] == Direction.SHORT and d["close_price"] <= d["open_price"])
+            )
+            line_color: str = "red" if is_profit else "green"
+
+            mark_line_data.append([
+                {
+                    "coord": [open_str, d["open_price"]],
+                    "lineStyle": {"color": line_color},
+                },
+                {
+                    "coord": [close_str, d["close_price"]],
+                },
+            ])
+
+            is_long: bool = d["direction"] == Direction.LONG
+            marker_color: str = "yellow" if is_long else "magenta"
+
+            # Open marker — offset upward if position already used
+            open_key = (open_str, d["open_price"])
+            prev_count = used_positions.get(open_key, 0)
+            used_positions[open_key] = prev_count + 1
+
+            mark_point_data.append(
+                {
+                    "name": f"{'Buy' if is_long else 'Short'} {d['volume']}手 @ {d['open_price']:.2f}",
+                    "coord": [open_str, d["open_price"]],
+                    "symbol": "triangle",
+                    "symbolSize": 15,
+                    "symbolRotate": 0 if is_long else 180,
+                    "symbolOffset": [0, -18 * prev_count],
+                    "itemStyle": {"color": marker_color},
+                }
+            )
+            # Close marker — record position but no offset
+            close_key = (close_str, d["close_price"])
+            used_positions[close_key] = used_positions.get(close_key, 0) + 1
+
+            mark_point_data.append(
+                {
+                    "name": f"{'Sell' if is_long else 'Cover'} {d['volume']}手 @ {d['close_price']:.2f}",
+                    "coord": [close_str, d["close_price"]],
+                    "symbol": "triangle",
+                    "symbolSize": 15,
+                    "symbolRotate": 180 if is_long else 0,
+                    "itemStyle": {"color": marker_color},
+                }
+            )
+
+        return mark_line_data, mark_point_data
 
     def clear_data(self) -> None:
         """"""
         self.updated = False
+        self.bars = []
+        self._trade_pairs.clear()
+        self._db_interval_str = ""
+        self._strategy_setting = {}
+        self._custom_indicator_data = {}
 
-        candle_plot: pg.PlotItem = self.chart.get_plot("candle")
-        for item in self.items:
-            candle_plot.removeItem(item)
-        self.items.clear()
-
-        self.chart.clear_all()
-
-        self.dt_ix_map.clear()
-        self.ix_bar_map.clear()
+        prefix: str = f"vnpy_backtest_{id(self)}_"
+        for fname in os.listdir(tempfile.gettempdir()):
+            if fname.startswith(prefix):
+                try:
+                    os.remove(os.path.join(tempfile.gettempdir(), fname))
+                except OSError:
+                    pass
+        self._html_path = ""
 
     def is_updated(self) -> bool:
         """"""
         return self.updated
+
+    def update_custom_indicators(self, data: dict) -> None:
+        """"""
+        self._custom_indicator_data = data
 
 
 def generate_trade_pairs(trades: list) -> list:
